@@ -1,6 +1,6 @@
 name: flutter_billing
 description: Lớp mua hàng trong app (IAP) dùng chung — bọc `in_app_purchase`.
-version: 0.2.1
+version: 0.3.0
 publish_to: 'none' # có path dependency (flutter_core) nên không đẩy pub.dev
 homepage:
 
@@ -21,6 +21,13 @@ dependencies:
   # import mà KHÔNG khai báo — chạy được nhờ transitive, nhưng `pub` cảnh báo và
   # sẽ gãy ngay khi in_app_purchase đổi cây phụ thuộc.
   in_app_purchase_android: ^0.5.3
+  # 0.3.0: `Sk2PurchaseParam` (ưu đãi có chữ ký), `SK2Transaction.unfinished/
+  # currentEntitlements` cho `recoverTransactions`. 0.4.16 là bản đầu có
+  # `currentEntitlements()`.
+  in_app_purchase_storekit: ^0.4.16
+  # `InAppPurchasePlatform` / `InAppPurchasePlatformAddition` để nhận ra nền
+  # tảng StoreKit mà không cần đoán theo `Platform.isIOS`.
+  in_app_purchase_platform_interface: ^1.4.0
   # Dùng trong `signature_checker.dart` — cũng thiếu khai báo ở bản 0.0.1.
   package_info_plus: any
   injectable: ^2.7.0

@@ -54,6 +54,11 @@ dependencies:
    }
    ```
 
+   Verifier phụ thuộc ngược vào repository (vd chính lớp giữ trạng thái
+   Premium) thì gắn thẳng thay vì đăng ký GetIt:
+   `(repository as BillingRepository_Impl).verifier = this` — hoặc đăng ký nó
+   vào GetIt bằng một module, vì repository chỉ tra verifier lúc có giao dịch.
+
 4. Dùng `BillingCubit` (hoặc `appInject<BillingRepository>()` trực tiếp):
 
    ```dart
@@ -62,6 +67,59 @@ dependencies:
    cubit.purchaseResponse.listen(...);            // pending / purchased / cancelled / error
    await cubit.restorePurchases();                // nút bắt buộc theo luật App Store
    ```
+
+## Danh mục gói từ server
+
+Product id chỉ biết sau khi hỏi BE (gói theo chiến dịch, base plan Play...):
+
+```dart
+getIt.registerSingleton(BillingRequestProvider(
+  const [],
+  loadOnStart: false,       // chưa biết id thì đừng hỏi store lúc khởi động
+  restoreAfterLoad: false,  // app tự quyết lúc nào khôi phục
+  storeTimeout: const Duration(seconds: 45),
+));
+
+// Lúc có danh mục:
+appInject<BillingRequestProvider>().replace([
+  for (final id in idsFromServer) BillingRequest(id, id, 30),
+]);
+final items = await repository.loadProducts(force: true);
+```
+
+Google Play trả một `ProductItem` cho **mỗi offer** của gói đăng ký; chọn mục
+đúng `basePlanId`/`offerId` rồi mua thẳng mục đó — `offerToken` đi theo
+`GooglePlayProductDetails`. Ưu đãi App Store có chữ ký: dựng lại `ProductItem`
+với `promotionalOffer`.
+
+## Giao dịch treo
+
+Verifier trả `unavailable` (chưa đăng nhập, mất mạng) thì giao dịch **không**
+đóng. StoreKit chỉ tự phát lại nó ở lần khởi động sau; muốn thử lại ngay — lúc
+đăng nhập xong, lúc app quay lại từ nền — gọi:
+
+```dart
+await repository.recoverTransactions(
+  includeEntitlements: !alreadyPremium, // đã Premium thì chỉ cần cái còn treo
+);
+```
+
+Nút "Khôi phục" trên iOS: `syncWithStore()` (hiện hộp thoại Apple ID) rồi
+`restorePurchases()`.
+
+## Mã lỗi
+
+`PurchaseResponse.errorCode` khi `purchaseStatus == PurState.error`: mã của
+store (`IAPError.code`), hoặc một trong `BillingErrorCode`:
+
+| Mã | Nghĩa | Giao dịch |
+|---|---|---|
+| `invalid_signature` | `SignatureChecker` báo APK lạ | đã đóng |
+| `server_rejected` | verifier trả `rejected` | đã đóng |
+| `verify_unavailable` | verifier trả `unavailable` / ném | **chưa** đóng |
+| `complete_failed` | đã cấp quyền nhưng đóng lỗi/quá `storeTimeout` | chưa đóng, store phát lại |
+| `stream_error` | `purchaseStream` báo lỗi (`productID` rỗng) | — |
+| `handle_failed` | exception ngoài dự kiến khi xử lý | tuỳ chỗ ném |
 
 ## Hai kiểu đọc gói
 
@@ -89,6 +147,9 @@ hỏng". Cần phân biệt thì dùng `loadProducts()`.
 
 ## Lịch sử
 
+- **0.3.0** — danh mục gói từ server, ưu đãi App Store có chữ ký,
+  `recoverTransactions` / `syncWithStore`, hàng đợi xử lý tuần tự,
+  `storeTimeout`; `buyProduct` ném `PurchaseNotLaunched`.
 - **0.2.0** — `PurchaseResponse` lộ `serverVerificationData` (JWS) + hook
   `PurchaseVerifier` để xác minh với server **trước khi** đóng giao dịch.
 - **0.1.0** — bỏ vỏ plugin native (ghim AGP 7.3 / compileSdk 31, làm vỡ build

@@ -14,17 +14,39 @@ import 'package:flutter_core/core.dart';
 import 'package:get_it/get_it.dart';
 import 'package:in_app_purchase/in_app_purchase.dart';
 import 'package:in_app_purchase_android/in_app_purchase_android.dart';
+import 'package:in_app_purchase_platform_interface/in_app_purchase_platform_interface.dart';
+import 'package:in_app_purchase_storekit/in_app_purchase_storekit.dart';
+import 'package:in_app_purchase_storekit/store_kit_2_wrappers.dart';
 import 'package:injectable/injectable.dart';
 import 'package:rxdart/rxdart.dart';
 
 /// Store không dùng được (máy tắt mua hàng, chưa đăng nhập store, sandbox lỗi).
 class BillingUnavailable implements Exception {
-  const BillingUnavailable([this.reason]);
+  const BillingUnavailable([this.reason, this.storeDisabled = false]);
 
   final String? reason;
 
+  /// `true` khi chính máy báo không mua được (`isAvailable() == false`: Screen
+  /// Time / MDM, chưa đăng nhập tài khoản store). `false` khi store trả lời
+  /// nhưng lỗi — thường là cấu hình gói phía cửa hàng.
+  final bool storeDisabled;
+
   @override
   String toString() => 'BillingUnavailable(${reason ?? 'store not available'})';
+}
+
+/// Store từ chối mở luồng thanh toán (`buyNonConsumable` trả `false`).
+///
+/// Chỉ Google Play làm vậy — `launchBillingFlow` trả mã khác `OK` (đã sở hữu
+/// gói, cấu hình sai...) và **không** phát gì lên `purchaseStream`. Bản 0.2.x
+/// nuốt giá trị này, nên bên gọi chờ một kết quả không bao giờ tới.
+class PurchaseNotLaunched implements Exception {
+  const PurchaseNotLaunched(this.productId);
+
+  final String productId;
+
+  @override
+  String toString() => 'PurchaseNotLaunched($productId)';
 }
 
 abstract class BillingRepository extends Executable {
@@ -44,16 +66,43 @@ abstract class BillingRepository extends Executable {
   Future<List<ProductItem>> loadProducts({bool force = false});
 
   /// Mở luồng thanh toán. `Future` hoàn tất khi store **nhận** yêu cầu, KHÔNG
-  /// phải khi mua xong — kết quả về qua [purchaseResponseStream].
+  /// phải khi mua xong — kết quả về qua [purchaseResponseStream]. Ném
+  /// [PurchaseNotLaunched] khi store từ chối mở luồng.
   ///
   /// [appAccountToken] (từ 0.2.1): mã **tài khoản của app** đang mua, phải là
   /// UUID. StoreKit 2 ghi nó vào giao dịch đã ký (`appAccountToken` trong JWS),
-  /// nên server biết chắc ai trả tiền kể cả khi về sau tài khoản khác khôi phục
-  /// giao dịch đó. Không phải UUID thì StoreKit bỏ qua.
+  /// Play Billing ghi vào `obfuscatedAccountId`, nên server biết chắc ai trả
+  /// tiền kể cả khi về sau tài khoản khác khôi phục giao dịch đó.
+  ///
+  /// Ưu đãi App Store có chữ ký đi theo [ProductItem.promotionalOffer].
   Future<void> buyProduct(ProductItem productItem, {String? appAccountToken});
 
   /// Khôi phục giao dịch cũ (bắt buộc phải có nút này theo luật App Store).
   Future<void> restorePurchases();
+
+  /// iOS: `AppStore.sync()` — ép App Store đồng bộ giao dịch của Apple ID về
+  /// máy. **Hiện hộp thoại đăng nhập Apple ID**, nên chỉ gọi khi người dùng tự
+  /// bấm "Khôi phục", ngay trước [restorePurchases]. Nền tảng khác: không làm gì.
+  Future<void> syncWithStore();
+
+  /// Đưa giao dịch đang nằm ở store qua **đúng đường xử lý** của
+  /// `purchaseStream` (verify → phát kết quả → đóng), rồi chờ tới khi xong.
+  ///
+  /// - iOS StoreKit 2: đọc `Transaction.unfinished` (phát với trạng thái
+  ///   `purchased`) và, nếu [includeEntitlements], `Transaction.currentEntitlements`
+  ///   (phát `restored`). Không hỏi Apple ID, không cần mở lại app.
+  /// - Mọi nền tảng: chờ các giao dịch đã nhận từ `purchaseStream` xử lý xong.
+  ///
+  /// [where] lọc giao dịch nào được xử lý. Trả về **mọi** giao dịch đọc được,
+  /// kể cả cái bị lọc, để app log/đối soát. Nền tảng khác iOS trả `[]`.
+  ///
+  /// Dùng khi verifier từng trả `unavailable` (giao dịch còn treo) và app muốn
+  /// thử lại ngay — lúc đăng nhập xong, lúc mở lại app từ nền — thay vì chờ
+  /// StoreKit phát lại ở lần khởi động sau.
+  Future<List<PurchaseDetails>> recoverTransactions({
+    bool includeEntitlements = true,
+    bool Function(PurchaseDetails purchase)? where,
+  });
 }
 
 @Singleton(as: BillingRepository)
@@ -61,12 +110,16 @@ abstract class BillingRepository extends Executable {
 class BillingRepository_Impl extends BillingRepository {
   BillingRepository_Impl(this.premiumHolder, this.billingRequestProvider) {
     _listenPurchaseUpdate();
-    queryAllProducts();
+    if (billingRequestProvider.loadOnStart) queryAllProducts();
   }
 
   final BillingRequestProvider billingRequestProvider;
 
   final PremiumHolder premiumHolder;
+
+  /// Verifier gắn thẳng, ưu tiên hơn bản đăng ký trong GetIt. Dùng khi verifier
+  /// phụ thuộc ngược vào repository (không dựng qua DI được) và trong test.
+  PurchaseVerifier? verifier;
 
   late final StreamController<PurchaseResponse> _purchaseResponseSC =
       StreamController.broadcast();
@@ -92,6 +145,15 @@ class BillingRepository_Impl extends BillingRepository {
   /// nhịp cũng đủ thổi bay Premium của người đã trả tiền.
   bool _restoreInFlight = false;
 
+  /// Mọi giao dịch — từ `purchaseStream` lẫn [recoverTransactions] — xử lý
+  /// **lần lượt** qua đây.
+  ///
+  /// Bản 0.2.x xử lý tuần tự trong một lượt phát, nhưng hai lượt phát chạy
+  /// chồng lên nhau (callback `async` của `listen` không chờ nhau): verifier
+  /// thấy hai giao dịch cùng lúc, còn bên đọc kết quả không biết lỗi vừa nhận
+  /// là của giao dịch nào.
+  Future<void> _queue = Future.value();
+
   @override
   @disposeMethod
   Future<void> dispose() async {
@@ -107,6 +169,11 @@ class BillingRepository_Impl extends BillingRepository {
     _productItemsBS.addSafety(productItems);
   }
 
+  Future<T> _store<T>(Future<T> call) {
+    final timeout = billingRequestProvider.storeTimeout;
+    return timeout == null ? call : call.timeout(timeout);
+  }
+
   /// Chữ ký chỉ kiểm tra khi app **có đăng ký** [SignatureChecker].
   ///
   /// Bản 0.0.1 gọi thẳng `appInject<SignatureChecker>()`: app nào quên đăng ký
@@ -120,19 +187,53 @@ class BillingRepository_Impl extends BillingRepository {
   }
 
   void _listenPurchaseUpdate() {
-    _purchaseStreamSubscription = InAppPurchase.instance.purchaseStream.listen((
-      purchaseDetails,
-    ) async {
-      if (purchaseDetails.isEmpty) {
-        if (_restoreInFlight) {
-          _restoreInFlight = false;
-          _activePremium(null);
+    _purchaseStreamSubscription = InAppPurchase.instance.purchaseStream.listen(
+      (purchaseDetails) {
+        if (purchaseDetails.isEmpty) {
+          if (_restoreInFlight) {
+            _restoreInFlight = false;
+            _activePremium(null);
+          }
+          return;
         }
-        return;
-      }
-      _restoreInFlight = false;
-      for (final purchase in purchaseDetails) {
-        await _handleOne(purchase);
+        _restoreInFlight = false;
+        unawaited(_enqueue(purchaseDetails));
+      },
+      // Không có nhánh này thì lỗi của stream rơi vào zone gốc, còn UI đang
+      // chờ kết quả thì chờ mãi.
+      onError: (Object error) {
+        debugPrint('[flutter_billing] purchaseStream lỗi: $error');
+        _emit(
+          PurchaseResponse.error(
+            '',
+            errorCode: BillingErrorCode.streamError,
+            errorMessage: '$error',
+            cause: error,
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _enqueue(List<PurchaseDetails> purchases) {
+    return _queue = _queue.then((_) async {
+      for (final purchase in purchases) {
+        try {
+          await _handleOne(purchase);
+        } catch (error) {
+          debugPrint(
+            '[flutter_billing] xử lý ${purchase.productID} lỗi: $error',
+          );
+          _emit(
+            PurchaseResponse.error(
+              purchase.productID,
+              details: purchase,
+              errorCode: BillingErrorCode.handleFailed,
+              errorMessage: '$error',
+              cause: error,
+            ),
+          );
+        }
       }
     });
   }
@@ -168,7 +269,7 @@ class BillingRepository_Impl extends BillingRepository {
             PurchaseResponse.error(
               purchase.productID,
               details: purchase,
-              errorCode: 'invalid_signature',
+              errorCode: BillingErrorCode.invalidSignature,
             ),
           );
           break;
@@ -187,7 +288,7 @@ class BillingRepository_Impl extends BillingRepository {
               PurchaseResponse.error(
                 purchase.productID,
                 details: purchase,
-                errorCode: 'server_rejected',
+                errorCode: BillingErrorCode.serverRejected,
               ),
             );
           case VerifyResult.unavailable:
@@ -198,7 +299,7 @@ class BillingRepository_Impl extends BillingRepository {
               PurchaseResponse.error(
                 purchase.productID,
                 details: purchase,
-                errorCode: 'verify_unavailable',
+                errorCode: BillingErrorCode.verifyUnavailable,
               ),
             );
             return;
@@ -208,8 +309,29 @@ class BillingRepository_Impl extends BillingRepository {
     // Giao dịch chưa "finish" thì StoreKit phát lại nó mỗi lần mở app, và Apple
     // từ chối bản build để nguyên như vậy — nên vẫn phải đóng cả với trường hợp
     // lỗi/huỷ/bị server từ chối.
-    if (purchase.pendingCompletePurchase) {
-      await InAppPurchase.instance.completePurchase(purchase);
+    await _complete(purchase);
+  }
+
+  /// Đóng giao dịch. Lỗi/treo không được chặn hàng đợi: báo
+  /// [BillingErrorCode.completeFailed] rồi đi tiếp — giao dịch chưa đóng sẽ
+  /// được store phát lại và đóng ở lượt sau.
+  Future<void> _complete(PurchaseDetails purchase) async {
+    if (!purchase.pendingCompletePurchase) return;
+    try {
+      await _store(InAppPurchase.instance.completePurchase(purchase));
+    } catch (error) {
+      debugPrint(
+        '[flutter_billing] completePurchase ${purchase.productID} lỗi: $error',
+      );
+      _emit(
+        PurchaseResponse.error(
+          purchase.productID,
+          details: purchase,
+          errorCode: BillingErrorCode.completeFailed,
+          errorMessage: '$error',
+          cause: error,
+        ),
+      );
     }
   }
 
@@ -218,13 +340,18 @@ class BillingRepository_Impl extends BillingRepository {
 
   /// Hỏi server của app xem giao dịch này có thật không.
   ///
-  /// Không đăng ký [PurchaseVerifier] ⇒ tin store luôn (app không có server).
-  /// Verifier ném thì coi như **chưa biết**: nó vi phạm hợp đồng của mình, và
-  /// đoán "hợp lệ" ở đây là phát Premium theo lời của thiết bị.
+  /// Không có [PurchaseVerifier] (gắn thẳng hoặc đăng ký GetIt) ⇒ tin store
+  /// luôn (app không có server). Verifier ném thì coi như **chưa biết**: nó vi
+  /// phạm hợp đồng của mình, và đoán "hợp lệ" ở đây là phát Premium theo lời
+  /// của thiết bị.
   Future<VerifyResult> _verifyWithServer(PurchaseDetails purchase) async {
-    if (!GetIt.I.isRegistered<PurchaseVerifier>()) return VerifyResult.granted;
+    final verifier = this.verifier ??
+        (GetIt.I.isRegistered<PurchaseVerifier>()
+            ? GetIt.I<PurchaseVerifier>()
+            : null);
+    if (verifier == null) return VerifyResult.granted;
     try {
-      return await GetIt.I<PurchaseVerifier>().verify(purchase);
+      return await verifier.verify(purchase);
     } catch (_) {
       return VerifyResult.unavailable;
     }
@@ -249,17 +376,21 @@ class BillingRepository_Impl extends BillingRepository {
   Future<List<ProductItem>> loadProducts({bool force = false}) async {
     if (!force && _productsItem.isNotEmpty) return List.of(_productsItem);
 
-    if (!await InAppPurchase.instance.isAvailable()) {
+    if (!await _store(InAppPurchase.instance.isAvailable())) {
       updateProductItem([]);
       // Máy tắt mua hàng (Screen Time / MDM), hoặc chưa đăng nhập tài khoản
       // store. Phải log: không có nó thì cả luồng im lặng tuyệt đối và không ai
       // biết phân biệt với "chưa ai mở màn paywall".
       debugPrint('[flutter_billing] InAppPurchase.isAvailable() = false');
-      throw const BillingUnavailable('in-app purchase disabled on this device');
+      throw const BillingUnavailable(
+        'in-app purchase disabled on this device',
+        true,
+      );
     }
 
-    final response = await InAppPurchase.instance.queryProductDetails(
-      billingRequestProvider.allProducts,
+    final requested = billingRequestProvider.allProducts;
+    final response = await _store(
+      InAppPurchase.instance.queryProductDetails(requested),
     );
     if (response.error != null) {
       updateProductItem([]);
@@ -274,8 +405,7 @@ class BillingRepository_Impl extends BillingRepository {
       debugPrint(
         '[flutter_billing] queryProductDetails lỗi: '
         '${response.error!.code} ${response.error!.message} '
-        '(${response.error!.details}) — đã hỏi: '
-        '${billingRequestProvider.allProducts.join(", ")}',
+        '(${response.error!.details}) — đã hỏi: ${requested.join(", ")}',
       );
       throw BillingUnavailable(response.error!.message);
     }
@@ -295,23 +425,29 @@ class BillingRepository_Impl extends BillingRepository {
     }
     final items = _mapProductDetail(response.productDetails);
     debugPrint(
-      '[flutter_billing] store trả ${items.length}/'
-      '${billingRequestProvider.allProducts.length} gói: '
+      '[flutter_billing] store trả ${items.length}/${requested.length} gói: '
       '${items.map((e) => "${e.productDetail.id}=${e.productDetail.price}").join(" | ")}',
     );
     updateProductItem(items);
 
     // Đọc lại quyền từ giao dịch cũ. Không `await` để trả gói về cho UI ngay —
     // kết quả khôi phục đi đường `purchaseStream`.
-    unawaited(restorePurchases());
+    if (billingRequestProvider.restoreAfterLoad) {
+      unawaited(
+        restorePurchases().catchError(
+          (Object e) => debugPrint(
+              '[flutter_billing] khôi phục sau loadProducts lỗi: $e'),
+        ),
+      );
+    }
     return items;
   }
 
   List<ProductItem> _mapProductDetail(List<ProductDetails> productDetails) {
+    final requests = billingRequestProvider.productRequestMap;
     final productItems = <ProductItem>[];
     for (final product in productDetails) {
-      final billingRequest =
-          billingRequestProvider.productRequestMap[product.id];
+      final billingRequest = requests[product.id];
       if (billingRequest == null) continue;
       productItems.add(
         ProductItem(label: billingRequest.label, productDetail: product)
@@ -329,25 +465,101 @@ class BillingRepository_Impl extends BillingRepository {
     ProductItem productItem, {
     String? appAccountToken,
   }) async {
-    final purchaseParams = PurchaseParam(
-      productDetails: productItem.productDetail,
-      // `in_app_purchase_storekit` (StoreKit 2) chuyển thẳng trường này thành
-      // `Product.PurchaseOption.appAccountToken`.
-      applicationUserName: appAccountToken,
+    final offer = productItem.promotionalOffer;
+    // `applicationUserName`: StoreKit 2 chuyển thành
+    // `Product.PurchaseOption.appAccountToken`, Play Billing thành
+    // `obfuscatedAccountId`. Offer của Play lấy từ `offerToken` của chính
+    // `GooglePlayProductDetails`.
+    final purchaseParams = offer == null
+        ? PurchaseParam(
+            productDetails: productItem.productDetail,
+            applicationUserName: appAccountToken,
+          )
+        : Sk2PurchaseParam(
+            productDetails: productItem.productDetail,
+            applicationUserName: appAccountToken,
+            promotionalOffer: offer,
+          );
+    final launched = await InAppPurchase.instance.buyNonConsumable(
+      purchaseParam: purchaseParams,
     );
-    await InAppPurchase.instance.buyNonConsumable(purchaseParam: purchaseParams);
+    if (!launched) throw PurchaseNotLaunched(productItem.productDetail.id);
   }
 
   @override
   Future<void> restorePurchases() async {
     _restoreInFlight = true;
     try {
-      await InAppPurchase.instance.restorePurchases();
+      await _store(InAppPurchase.instance.restorePurchases());
     } catch (_) {
       _restoreInFlight = false;
       rethrow;
     }
   }
+
+  @override
+  Future<void> syncWithStore() async {
+    final addition = InAppPurchasePlatformAddition.instance;
+    if (addition is! InAppPurchaseStoreKitPlatformAddition) return;
+    await _store(addition.sync());
+  }
+
+  @override
+  Future<List<PurchaseDetails>> recoverTransactions({
+    bool includeEntitlements = true,
+    bool Function(PurchaseDetails purchase)? where,
+  }) async {
+    if (InAppPurchasePlatform.instance is! InAppPurchaseStoreKitPlatform ||
+        !InAppPurchaseStoreKitPlatform.isStoreKit2Enabled) {
+      await _enqueue(const []);
+      return const [];
+    }
+    final unfinished = await _store(SK2Transaction.unfinishedTransactions());
+    final active = await _store(SK2Transaction.currentEntitlements());
+    final unfinishedIds = {for (final t in unfinished) t.id};
+    final transactions = {
+      for (final t in active) t.id: t,
+      for (final t in unfinished) t.id: t,
+    };
+    final found = [
+      for (final t in transactions.values)
+        _sk2Details(
+          t,
+          unfinishedIds.contains(t.id)
+              ? PurchaseStatus.purchased
+              : PurchaseStatus.restored,
+        ),
+    ];
+    await _enqueue([
+      for (final p in found)
+        if ((includeEntitlements || p.status == PurchaseStatus.purchased) &&
+            (where?.call(p) ?? true))
+          p,
+    ]);
+    return found;
+  }
+
+  /// Dựng giống hệt thứ `purchaseStream` của StoreKit 2 phát ra, để verifier
+  /// và [_complete] không phân biệt được giao dịch đến từ đường nào.
+  static SK2PurchaseDetails _sk2Details(
+    SK2Transaction transaction,
+    PurchaseStatus status,
+  ) =>
+      SK2PurchaseDetails(
+        productID: transaction.productId,
+        purchaseID: transaction.id,
+        verificationData: PurchaseVerificationData(
+          localVerificationData: transaction.jsonRepresentation ?? '',
+          // JWS của giao dịch — thứ server cần.
+          serverVerificationData: transaction.receiptData ?? '',
+          source: 'app_store',
+        ),
+        transactionDate: transaction.purchaseDate,
+        status: status,
+        appAccountToken: transaction.appAccountToken,
+        expirationDate: transaction.expirationDate,
+        sk2Transaction: transaction,
+      );
 
   /// Chỉ Android mới cần: gói mua-một-lần đăng ký kiểu `consumable` phải được
   /// "tiêu thụ" thì Play mới cho mua lại. Giữ lại cho app nào dùng tới.

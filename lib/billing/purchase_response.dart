@@ -23,28 +23,37 @@ class PurchaseResponse {
   /// Câu lỗi store trả về, đã có sẵn ngôn ngữ của máy.
   final String? errorMessage;
 
+  /// Exception gốc khi lỗi đến từ code chứ không phải từ store (vd
+  /// [BillingErrorCode.completeFailed], [BillingErrorCode.streamError]) — để
+  /// app log được mã lỗi thật thay vì chỉ một chuỗi.
+  final Object? cause;
+
   PurchaseResponse.error(
     this.productID, {
     this.details,
     this.errorCode,
     this.errorMessage,
+    this.cause,
   }) : purchaseStatus = PurState.error;
 
   PurchaseResponse.purchased(this.productID, {this.details})
       : purchaseStatus = PurState.purchased,
         errorCode = null,
-        errorMessage = null;
+        errorMessage = null,
+        cause = null;
 
   PurchaseResponse.pending(this.productID, {this.details})
       : purchaseStatus = PurState.pending,
         errorCode = null,
-        errorMessage = null;
+        errorMessage = null,
+        cause = null;
 
   /// Người dùng tự đóng luồng thanh toán — **không phải lỗi**, đừng hiện dialog.
   PurchaseResponse.cancelled(this.productID, {this.details})
       : purchaseStatus = PurState.cancelled,
         errorCode = null,
-        errorMessage = null;
+        errorMessage = null,
+        cause = null;
 
   PurchaseResponse({
     required this.purchaseStatus,
@@ -52,6 +61,7 @@ class PurchaseResponse {
     this.details,
     this.errorCode,
     this.errorMessage,
+    this.cause,
   });
 
   bool get isSuccess => purchaseStatus == PurState.purchased;
@@ -74,3 +84,28 @@ class PurchaseResponse {
 }
 
 enum PurState { pending, purchased, cancelled, error }
+
+/// Mã lỗi do chính `flutter_billing` đặt vào [PurchaseResponse.errorCode].
+/// Mã khác là của store (`IAPError.code`).
+abstract final class BillingErrorCode {
+  /// `SignatureChecker` đã đăng ký báo chữ ký APK sai. Giao dịch đã đóng.
+  static const invalidSignature = 'invalid_signature';
+
+  /// `PurchaseVerifier` trả `rejected`. Giao dịch đã đóng.
+  static const serverRejected = 'server_rejected';
+
+  /// `PurchaseVerifier` trả `unavailable` (hoặc ném). Giao dịch **chưa** đóng
+  /// — store sẽ phát lại.
+  static const verifyUnavailable = 'verify_unavailable';
+
+  /// Đã công nhận quyền nhưng `completePurchase` lỗi/quá `storeTimeout`. Phát
+  /// **sau** `purchased` của cùng giao dịch; store sẽ phát lại nó để đóng lần
+  /// nữa.
+  static const completeFailed = 'complete_failed';
+
+  /// `purchaseStream` báo lỗi. `productID` rỗng, lỗi gốc ở `cause`.
+  static const streamError = 'stream_error';
+
+  /// Xử lý một giao dịch ném exception ngoài dự kiến. Lỗi gốc ở `cause`.
+  static const handleFailed = 'handle_failed';
+}
